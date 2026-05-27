@@ -1,0 +1,71 @@
+{
+  "output": {
+    "filePath": "repomix-output.txt",
+    "style": "plain",
+    "headerText": "Nutrition Platform — full source snapshot for AI context",
+    "removeComments": false,
+    "removeEmptyLines": false,
+    "showLineNumbers": true,
+    "copyToClipboard": false
+  },
+  "include": [
+    "**/*.py",
+    "**/*.ts",
+    "**/*.tsx",
+    "**/*.js",
+    "**/*.jsx",
+    "**/*.sql",
+    "**/*.yaml",
+    "**/*.yml",
+    "**/*.json",
+    "**/*.md",
+    "**/*.env.example",
+    "**/*.toml",
+    "**/*.cfg",
+    "**/*.ini",
+    "**/*.sh",
+    "Dockerfile",
+    "**/Dockerfile",
+    "**/.dockerignore"
+  ],
+  "ignore": {
+    "useGitignore": true,
+    "useDefaultPatterns": true,
+    "customPatterns": [
+      "node_modules/**",
+      "__pycache__/**",
+      "**/__pycache__/**",
+      ".git/**",
+      "**/*.pyc",
+      "**/*.pyo",
+      "dist/**",
+      "build/**",
+      ".next/**",
+      ".env",
+      ".env.*",
+      "!.env.example",
+      "venv/**",
+      ".venv/**",
+      "**/*.log",
+      "docker/volumes/**",
+      "postgres_data/**",
+      "kafka_data/**",
+      "zookeeper_data/**",
+      "package-lock.json",
+      "yarn.lock",
+      "pnpm-lock.yaml",
+      "*.lock",
+      "repomix-output.txt",
+      "**/*.egg-info/**",
+      ".pytest_cache/**",
+      ".mypy_cache/**",
+      ".ruff_cache/**",
+      "htmlcov/**",
+      ".coverage",
+      "alembic/versions/**"
+    ]
+  },
+  "security": {
+    "enableSecurityCheck": true
+  }
+}

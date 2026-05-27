@@ -1,0 +1,35 @@
+# ============================================================================
+# ML Worker - lightweight ML stack (no TensorFlow)
+# ============================================================================
+
+# Web framework
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+
+# Pydantic
+pydantic==2.9.2
+pydantic-settings==2.5.2
+
+# Database (read-only)
+sqlalchemy[asyncio]==2.0.34
+asyncpg==0.29.0
+
+# Data + ML
+pandas==2.2.3
+numpy==1.26.4
+scikit-learn==1.5.2
+scipy==1.14.1
+
+# Embeddings + Vector search
+sentence-transformers==3.1.1
+faiss-cpu==1.8.0
+torch==2.4.1                 # CPU only - via pip default
+huggingface-hub==0.25.1
+
+# Chatbot
+google-generativeai==0.8.3
+
+# Utilities
+loguru==0.7.2
+httpx==0.27.2
+python-dotenv==1.0.1

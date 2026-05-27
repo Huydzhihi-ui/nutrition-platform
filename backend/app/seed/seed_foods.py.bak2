@@ -1,0 +1,219 @@
+"""Seed foods table from 5 CSV files.
+
+Reproduces the merge logic from test2.py:
+  1. Generate Food_ID hash (md5[:8] of lowercased+stripped food_name) for all 5 dfs
+  2. Pick comprehensive_foods_usda as the macro/USDA source
+  3. Augment with health_scores_allergens (energy_kcal, nutriscore, ...)
+  4. Merge allergen booleans from foods_allergens
+  5. Merge nova_group from foods_dietary_restrictions
+  6. Merge health_score from healthy_foods_database
+  7. Bulk-insert into Postgres `foods` (idempotent — skip if already populated)
+
+Usage:
+  docker compose exec backend python -m app.seed.seed_foods
+"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import math
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+from loguru import logger
+from sqlalchemy import select, func
+from sqlalchemy.dialects.postgresql import insert
+
+from app.core.database import AsyncSessionLocal
+from app.models.food import Food
+
+DATA_DIR = Path("/app/data") if Path("/app/data").exists() else Path(__file__).resolve().parents[3] / "data"
+
+CSV_FILES = {
+    "usda":      "comprehensive_foods_usda.csv",
+    "health":    "foods_health_scores_allergens.csv",
+    "allergen":  "foods_allergens.csv",
+    "diet":      "foods_dietary_restrictions.csv",
+    "healthy":   "healthy_foods_database.csv",
+}
+
+CHUNK_SIZE = 1000  # batch insert size
+
+
+def _hash_food_id(name: Any) -> str:
+    if pd.isna(name) or name is None:
+        return "FOOD_UNKNOWN"
+    clean = str(name).strip().lower()
+    h = hashlib.md5(clean.encode("utf-8")).hexdigest()[:8].upper()
+    return f"FOOD_{h}"
+
+
+def _safe_float(v) -> float | None:
+    """Convert pandas NaN to None, otherwise float."""
+    if v is None or pd.isna(v):
+        return None
+    try:
+        f = float(v)
+        if math.isnan(f) or math.isinf(f):
+            return None
+        return f
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_int(v) -> int | None:
+    f = _safe_float(v)
+    return int(f) if f is not None else None
+
+
+def _safe_str(v) -> str | None:
+    if v is None or pd.isna(v):
+        return None
+    s = str(v).strip()
+    return s or None
+
+
+def _safe_bool(v) -> bool:
+    if v is None or pd.isna(v):
+        return False
+    if isinstance(v, bool):
+        return v
+    s = str(v).strip().lower()
+    return s in ("true", "1", "yes", "y")
+
+
+def load_and_merge() -> pd.DataFrame:
+    """Read all 5 CSVs, hash to Food_ID, merge into 1 master DataFrame."""
+    logger.info(f"📂 Reading CSVs from {DATA_DIR}")
+    dfs = {}
+    for key, fname in CSV_FILES.items():
+        path = DATA_DIR / fname
+        if not path.exists():
+            raise FileNotFoundError(f"Missing CSV: {path}")
+        df = pd.read_csv(path)
+        logger.info(f"  {key:10s} {len(df):>6d} rows  ({fname})")
+        dfs[key] = df
+
+    # Hash Food_ID on all 5 sources (test2.py logic preserved)
+    dfs["usda"]["Food_ID"] = dfs["usda"]["food_name"].apply(_hash_food_id)
+    dfs["healthy"]["Food_ID"] = dfs["healthy"]["food_name"].apply(_hash_food_id)
+    dfs["health"]["Food_ID"] = dfs["health"]["product_name"].apply(_hash_food_id)
+    dfs["allergen"]["Food_ID"] = dfs["allergen"]["product_name"].apply(_hash_food_id)
+    dfs["diet"]["Food_ID"] = dfs["diet"]["product_name"].apply(_hash_food_id)
+
+    # ----- Master = USDA (40K rows, has full macros + canonical names) -----
+    master = dfs["usda"].copy()
+
+    # Pick required columns from health (energy_kcal, nutriscore, ecoscore, ingredients)
+    health_cols = ["Food_ID", "energy_kcal", "nutriscore_grade", "ecoscore_grade",
+                   "fat_100g", "saturated_fat_100g", "carbs_100g", "sugars_100g",
+                   "fiber_100g", "proteins_100g", "salt_100g", "sodium_100g",
+                   "ingredients", "brands"]
+    health_avail = [c for c in health_cols if c in dfs["health"].columns]
+    master = master.merge(dfs["health"][health_avail].drop_duplicates("Food_ID"),
+                          on="Food_ID", how="left", suffixes=("", "_off"))
+
+    # Allergen booleans (favor USDA's missing -> OFF data)
+    allergen_cols = ["Food_ID", "contains_gluten", "contains_dairy", "contains_nuts",
+                     "contains_soy", "contains_eggs", "contains_fish", "allergens"]
+    allergen_avail = [c for c in allergen_cols if c in dfs["allergen"].columns]
+    master = master.merge(dfs["allergen"][allergen_avail].drop_duplicates("Food_ID"),
+                          on="Food_ID", how="left", suffixes=("", "_a"))
+
+    # NOVA group (ultra-processing classification 1-4)
+    if "nova_group" in dfs["diet"].columns:
+        master = master.merge(
+            dfs["diet"][["Food_ID", "nova_group"]].drop_duplicates("Food_ID"),
+            on="Food_ID", how="left",
+        )
+
+    # Health score (0-100) from healthy DB
+    if "health_score" in dfs["healthy"].columns:
+        master = master.merge(
+            dfs["healthy"][["Food_ID", "health_score"]].drop_duplicates("Food_ID"),
+            on="Food_ID", how="left", suffixes=("", "_hd"),
+        )
+        if "health_score_hd" in master.columns:
+            # keep healthy DB version (richer)
+            master["health_score"] = master["health_score_hd"].combine_first(master.get("health_score"))
+            master.drop(columns=["health_score_hd"], inplace=True)
+
+    # De-dup by Food_ID (keep first - preserves USDA priority)
+    before = len(master)
+    master = master.drop_duplicates("Food_ID", keep="first").reset_index(drop=True)
+    logger.info(f"📦 Merged: {before} → {len(master)} unique foods")
+    return master
+
+
+def row_to_food_dict(row) -> dict[str, Any]:
+    """Map merged DataFrame row -> Food model fields."""
+    return {
+        "food_id_hash": row["Food_ID"],
+        "food_name": _safe_str(row.get("food_name")) or "Unknown",
+        "food_type": _safe_str(row.get("food_type")),
+        "food_category": _safe_str(row.get("food_category")),
+        "brand": _safe_str(row.get("brand_name") or row.get("brands")),
+        "ingredients": _safe_str(row.get("ingredients")),
+        "serving_size": _safe_float(row.get("serving_size")),
+        "serving_unit": _safe_str(row.get("serving_unit")),
+        # Macros (per 100g) - USDA columns are already per 100g
+        "calories": _safe_float(row.get("calories")),
+        "protein_g": _safe_float(row.get("protein_g")),
+        "fat_g": _safe_float(row.get("fat_g")),
+        "carbs_g": _safe_float(row.get("carbs_g")),
+        "fiber_g": _safe_float(row.get("fiber_g")),
+        "sugar_g": _safe_float(row.get("sugar_g")),
+        "saturated_fat_g": _safe_float(row.get("saturated_fat_g")),
+        "sodium_mg": _safe_float(row.get("sodium_mg")),
+        "cholesterol_mg": _safe_float(row.get("cholesterol_mg")),
+        "calcium_mg": _safe_float(row.get("calcium_mg")),
+        "iron_mg": _safe_float(row.get("iron_mg")),
+        "vitamin_c_mg": _safe_float(row.get("vitamin_c_mg")),
+        # OFF
+        "nutriscore_grade": _safe_str(row.get("nutriscore_grade")),
+        "nova_group": _safe_int(row.get("nova_group")),
+        "ecoscore_grade": _safe_str(row.get("ecoscore_grade")),
+        "health_score": _safe_int(row.get("health_score")),
+        "contains_gluten": _safe_bool(row.get("contains_gluten")),
+        "contains_dairy": _safe_bool(row.get("contains_dairy")),
+        "contains_nuts": _safe_bool(row.get("contains_nuts")),
+        "contains_soy": _safe_bool(row.get("contains_soy")),
+        "contains_eggs": _safe_bool(row.get("contains_eggs")),
+        "contains_fish": _safe_bool(row.get("contains_fish")),
+        "allergens_raw": _safe_str(row.get("allergens")),
+        "source": "USDA+OFF",
+    }
+
+
+async def run_seed(skip_if_populated: bool = True) -> dict[str, Any]:
+    df = load_and_merge()
+
+    async with AsyncSessionLocal() as session:
+        existing = (await session.execute(select(func.count(Food.id)))).scalar_one()
+        if existing > 0 and skip_if_populated:
+            logger.warning(f"⚠️ Foods table already has {existing} rows. Skip seed.")
+            return {"inserted": 0, "skipped_existing": existing}
+
+        total = len(df)
+        inserted = 0
+        for chunk_start in range(0, total, CHUNK_SIZE):
+            chunk = df.iloc[chunk_start:chunk_start + CHUNK_SIZE]
+            rows = [row_to_food_dict(r) for _, r in chunk.iterrows()]
+
+            # ON CONFLICT (food_id_hash) DO NOTHING - dedupe ngay tại DB
+            stmt = insert(Food).values(rows).on_conflict_do_nothing(index_elements=["food_id_hash"])
+            result = await session.execute(stmt)
+            await session.commit()
+            inserted += result.rowcount or 0
+
+            if chunk_start % (CHUNK_SIZE * 5) == 0:
+                logger.info(f"  Progress: {chunk_start + len(chunk)}/{total}")
+
+        logger.success(f"✅ Inserted {inserted} foods (table size: {existing + inserted})")
+        return {"inserted": inserted, "total_attempted": total, "previous_existing": existing}
+
+
+if __name__ == "__main__":
+    result = asyncio.run(run_seed())
+    print(result)

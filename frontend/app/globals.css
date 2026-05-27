@@ -1,0 +1,96 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* =====================================================================
+   HUPH brand refreshed for a premium nutrition analytics product.
+   ===================================================================== */
+@layer base {
+  :root {
+    --background: 155 18% 97%;
+    --foreground: 210 30% 14%;
+
+    --primary: 157 46% 18%;
+    --primary-foreground: 0 0% 100%;
+    --primary-dark: 164 48% 9%;
+
+    --accent: 177 58% 42%;
+    --accent-foreground: 180 54% 9%;
+    --accent-soft: 176 55% 94%;
+
+    --secondary: 165 24% 92%;
+    --secondary-foreground: 157 46% 18%;
+
+    --muted: 160 18% 94%;
+    --muted-foreground: 210 10% 43%;
+
+    --destructive: 0 75% 45%;
+    --destructive-foreground: 0 0% 100%;
+
+    --card: 0 0% 100%;
+    --card-foreground: 214 32% 21%;
+
+    --border: 170 20% 84%;
+    --input: 170 18% 86%;
+    --ring: 177 58% 42%;
+
+    --radius: 0.5rem;
+  }
+}
+
+@layer base {
+  * { @apply border-border; }
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    background:
+      radial-gradient(circle at top left, hsl(177 58% 42% / 0.06), transparent 28rem),
+      linear-gradient(135deg, hsl(155 18% 98%) 0%, hsl(170 20% 96%) 100%);
+  }
+}
+
+@layer utilities {
+  .app-surface {
+    background:
+      linear-gradient(180deg, hsl(0 0% 100% / 0.92), hsl(0 0% 100% / 0.82)),
+      radial-gradient(circle at top right, hsl(var(--accent) / 0.12), transparent 22rem);
+  }
+  .metric-glow {
+    box-shadow: 0 16px 45px hsl(164 48% 9% / 0.10);
+  }
+}
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 12mm;
+  }
+
+  body {
+    background: #fff !important;
+    color: #111827;
+  }
+
+  .print-shell-hidden,
+  .report-screen-only {
+    display: none !important;
+  }
+
+  .app-shell-body {
+    padding-left: 0 !important;
+  }
+
+  .app-shell-main {
+    padding: 0 !important;
+  }
+
+  .report-sheet {
+    max-width: none !important;
+    box-shadow: none !important;
+    border: 0 !important;
+  }
+
+  .report-avoid-break {
+    break-inside: avoid;
+  }
+}

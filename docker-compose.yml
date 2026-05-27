@@ -1,0 +1,245 @@
+name: nutrition-platform
+
+# =============================================================================
+# NUTRITION PLATFORM - Layer 2A
+# Postgres + Kafka + ZooKeeper + Debezium + Kafka UI + Backend (FastAPI)
+# =============================================================================
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL - logical replication enabled for Debezium CDC
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: np-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-nutrition}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/postgres-init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    command:
+      - "postgres"
+      - "-c"
+      - "wal_level=logical"
+      - "-c"
+      - "max_wal_senders=10"
+      - "-c"
+      - "max_replication_slots=10"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-nutrition}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [np-net]
+
+  # ---------------------------------------------------------------------------
+  # ZooKeeper
+  # ---------------------------------------------------------------------------
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    container_name: np-zookeeper
+    restart: unless-stopped
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks: [np-net]
+
+  # ---------------------------------------------------------------------------
+  # Kafka
+  # ---------------------------------------------------------------------------
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    container_name: np-kafka
+    restart: unless-stopped
+    depends_on: [zookeeper]
+    ports:
+      - "${KAFKA_PORT:-9092}:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    networks: [np-net]
+
+  # ---------------------------------------------------------------------------
+  # Debezium Connect
+  # ---------------------------------------------------------------------------
+  debezium:
+    image: debezium/connect:2.5
+    container_name: np-debezium
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      kafka:    { condition: service_healthy }
+    ports:
+      - "${DEBEZIUM_PORT:-8083}:8083"
+    environment:
+      BOOTSTRAP_SERVERS: kafka:29092
+      GROUP_ID: nutrition-cdc
+      CONFIG_STORAGE_TOPIC: cdc_configs
+      OFFSET_STORAGE_TOPIC: cdc_offsets
+      STATUS_STORAGE_TOPIC: cdc_statuses
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:8083/ | grep -q version"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    networks: [np-net]
+
+  # ---------------------------------------------------------------------------
+  # Kafka UI (dev tool) - http://localhost:8090
+  # ---------------------------------------------------------------------------
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: np-kafka-ui
+    restart: unless-stopped
+    depends_on: [kafka, debezium]
+    ports:
+      - "${KAFKA_UI_PORT:-8090}:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: nutrition-cluster
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: debezium
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://debezium:8083
+      DYNAMIC_CONFIG_ENABLED: "true"
+    networks: [np-net]
+
+
+  # ---------------------------------------------------------------------------
+  # pgAdmin 4 - PostgreSQL administration UI with Query Tool + ERD Tool
+  # http://localhost:8091
+  # Login: ${PGADMIN_DEFAULT_EMAIL:-admin@nutrition.app} / ${PGADMIN_DEFAULT_PASSWORD:-admin123456}
+  # Add server: Host=postgres, Port=5432, DB=nutrition, User=postgres, Password=postgres
+  # ---------------------------------------------------------------------------
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: np-pgadmin
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+    ports:
+      - "${PGADMIN_PORT:-8091}:80"
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:-admin@nutrition.app}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:-admin123456}
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    networks: [np-net]
+
+  # ---------------------------------------------------------------------------
+  # Backend - FastAPI (Layer 2A)
+  # http://localhost:8000/docs (Swagger), /redoc, /health
+  # ---------------------------------------------------------------------------
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: np-backend
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      kafka:    { condition: service_healthy }
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    env_file:
+      - .env
+    environment:
+      # Override DATABASE_URL to use container hostname `postgres`
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-nutrition}
+      ML_WORKER_URL: http://ml-worker:8001
+    volumes:
+      - ./backend:/app    # mount for hot reload in dev
+      - ./data:/app/data:ro    # CSV seed source
+      - /var/run/docker.sock:/var/run/docker.sock    # allow admin system logs for local Docker containers
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8000/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks: [np-net]
+
+  # ---------------------------------------------------------------------------
+  # ML Worker - Layer 2B (sklearn + SBERT + FAISS + Gemini)
+  # http://localhost:8001/docs - /predict, /recommendations, /chat, /admin
+  # ---------------------------------------------------------------------------
+  ml-worker:
+    build:
+      context: ./ml-worker
+      dockerfile: Dockerfile
+    container_name: np-ml-worker
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+    ports:
+      - "${ML_WORKER_PORT:-8001}:8001"
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-nutrition}
+    volumes:
+      - ./ml-worker:/app
+      - hf_cache:/app/.cache/huggingface
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8001/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks: [np-net]
+
+  # ---------------------------------------------------------------------------
+  # Frontend - Next.js 14 (Layer 3)
+  # http://localhost:3000
+  # ---------------------------------------------------------------------------
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: np-frontend
+    restart: unless-stopped
+    depends_on:
+      backend: { condition: service_healthy }
+    ports:
+      - "${FRONTEND_PORT:-3000}:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+      NEXT_PUBLIC_API_VERSION: v1
+    networks: [np-net]
+
+# =============================================================================
+volumes:
+  postgres_data:
+    name: np-postgres-data
+  hf_cache:
+    name: np-hf-cache
+  pgadmin_data:
+    name: np-pgadmin-data
+
+networks:
+  np-net:
+    name: np-net
+    driver: bridge
